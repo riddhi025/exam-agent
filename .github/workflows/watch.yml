@@ -1,0 +1,46 @@
+name: exam-agent
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # keeps relaunching; concurrency makes sure only one runs
+  workflow_dispatch:
+
+concurrency:
+  group: exam-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          pip install playwright anthropic
+          playwright install --with-deps chromium
+
+      - name: Run agent
+        run: python agent.py
+        env:
+          STORAGE_STATE: ${{ secrets.STORAGE_STATE }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EXAM_URL: https://exam.sanand.workers.dev/tds-2026-09-ga6
+          QUESTION_TITLE: The chart without a CSV
+          POLL_SECONDS: "15"
+          MAX_RUNTIME_SECONDS: "19800"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ github.run_id }}
+          path: out/
+          if-no-files-found: ignore
