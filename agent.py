@@ -14,10 +14,10 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-import anthropic
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
@@ -27,7 +27,8 @@ POLL = int(os.environ.get("POLL_SECONDS", "15"))
 MAX_RUNTIME = int(os.environ.get("MAX_RUNTIME_SECONDS", "19800"))  # 5.5 h
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "6"))
 FULL = float(os.environ.get("FULL_SCORE", "1"))
-MODEL = os.environ.get("MODEL", "claude-sonnet-5-5")
+GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()  # optional override
 
 OUT = pathlib.Path("out")
 DOCS = pathlib.Path("docs")
@@ -139,11 +140,76 @@ Output ONLY the file, in exactly this form (no other text):
 """
 
 
+def _http(url, body=None, timeout=120):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json"},
+    )
+    return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+
+
+_MODELS = None
+
+
+def pick_models():
+    """Ask Google which models this key can use; prefer newest non-lite flash models."""
+    global _MODELS
+    if _MODELS:
+        return _MODELS
+    if GEMINI_MODEL:
+        _MODELS = [GEMINI_MODEL]
+        return _MODELS
+    data = _http(f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key={GEMINI_KEY}")
+    cands = []
+    for m in data.get("models", []):
+        n = m["name"].split("/")[-1]
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        if "flash" not in n or any(x in n for x in ("lite", "image", "tts", "live", "audio", "exp", "robotics", "thinking")):
+            continue
+        v = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+        cands.append((float(v.group(1)) if v else 0, "preview" not in n, n))
+    cands.sort(reverse=True)
+    _MODELS = [n for _, _, n in cands] or ["gemini-2.5-flash"]
+    log("models to try:", _MODELS[:5])
+    return _MODELS
+
+
+def gemini_generate(parts):
+    body = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 16000},
+    }
+    last = None
+    for model in pick_models()[:5]:
+        for attempt in range(3):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_KEY}"
+                r = _http(url, body)
+                text = "".join(p.get("text", "") for p in r["candidates"][0]["content"].get("parts", []))
+                if text.strip():
+                    log("model used:", model)
+                    return text
+                last = RuntimeError("empty response from " + model)
+            except urllib.error.HTTPError as e:
+                last = RuntimeError(f"{model} HTTP {e.code}: {e.read()[:300]}")
+                log(str(last))
+                if e.code in (429, 500, 503):
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break  # 400/403/404: try next model
+            except Exception as e:  # network etc.
+                last = e
+                time.sleep(3)
+    raise RuntimeError(f"all Gemini models failed: {last}")
+
+
 def ask_llm(shots, text, html, js, feedback=None, prev=None):
     content = []
     for p in shots[:5]:
         data = base64.b64encode(p.read_bytes()).decode()
-        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}})
+        content.append({"inline_data": {"mime_type": "image/png", "data": data}})
     fb = ""
     if feedback:
         fb = (
@@ -151,10 +217,8 @@ def ask_llm(shots, text, html, js, feedback=None, prev=None):
             f"{feedback[:4000]}\n\nPrevious report:\n{(prev or '')[:20000]}\n"
             "Re-read the chart carefully and fix wrong or missing values.\n"
         )
-    content.append({"type": "text", "text": PROMPT.format(text=text[:8000], html=html, js=js or "none", feedback=fb)})
-    client = anthropic.Anthropic()
-    r = client.messages.create(model=MODEL, max_tokens=8000, messages=[{"role": "user", "content": content}])
-    out = "".join(b.text for b in r.content if b.type == "text")
+    content.append({"text": PROMPT.format(text=text[:8000], html=html, js=js or "none", feedback=fb)})
+    out = gemini_generate(content)
     m = re.search(r'<file name="([^"]+)">\n?(.*?)</file>', out, re.S)
     if not m:
         raise RuntimeError("LLM output had no <file> block: " + out[:300])
