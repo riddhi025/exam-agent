@@ -25,14 +25,14 @@ jobs:
 
       - name: Install
         run: |
-          pip install playwright anthropic
+          pip install playwright
           playwright install --with-deps chromium
 
       - name: Run agent
         run: python agent.py
         env:
           STORAGE_STATE: ${{ secrets.STORAGE_STATE }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           EXAM_URL: https://exam.sanand.workers.dev/tds-2026-09-ga6
           QUESTION_TITLE: The chart without a CSV
           POLL_SECONDS: "15"
